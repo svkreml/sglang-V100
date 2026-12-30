@@ -11,6 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -42,7 +45,8 @@ inline double now_ms() {
   return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
 }
 
-// Fast spin-barrier for 4 pinned GPU worker threads (zero kernel/futex latency!)
+// Hybrid spin-then-futex barrier: spins during active step bursts (zero kernel
+// latency on decode), sleeps in futex when idle so idle workers use 0% CPU.
 class SpinBarrier {
  public:
   explicit SpinBarrier(int count) : count_(count) {}
@@ -51,11 +55,18 @@ class SpinBarrier {
     if (arrived_.fetch_add(1, std::memory_order_acq_rel) == count_ - 1) {
       arrived_.store(0, std::memory_order_relaxed);
       gen_.fetch_add(1, std::memory_order_release);
+      syscall(SYS_futex, reinterpret_cast<int*>(&gen_), FUTEX_WAKE_PRIVATE, 0x7fffffff, nullptr, nullptr, 0);
     } else {
+      int spins = 0;
       while (gen_.load(std::memory_order_acquire) == gen) {
+        if (spins < 15000) {
 #if defined(__x86_64__)
-        __builtin_ia32_pause();
+          __builtin_ia32_pause();
 #endif
+          ++spins;
+        } else {
+          syscall(SYS_futex, reinterpret_cast<int*>(&gen_), FUTEX_WAIT_PRIVATE, gen, nullptr, nullptr, 0);
+        }
       }
     }
   }
